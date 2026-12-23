@@ -1,251 +1,200 @@
-import { detectLanguage } from './languageDetector';
-import {
-  generateLocalAudit,
-  generateLocalExplanation,
-  generateLocalTranslation,
-} from './localAnalyzer';
-import {
-  LANGUAGE_LABELS,
-  type AnalysisMode,
-  type AuditResult,
-  type DetectedLanguage,
-  type ExplainResult,
-  type LLMConfig,
-  type SourceLanguage,
-  type TargetLanguage,
-  type TranslateResult,
+import { z } from 'zod';
+import { resolveLanguageLabel } from '../data/languages';
+import type {
+  AnalysisMode,
+  AuditResult,
+  ExplainResult,
+  ProviderConfig,
+  TranslateResult,
 } from '../types/codelens';
+import { buildAuditPrompts, buildExplainPrompts, buildTranslatePrompts } from './prompts';
+import { createProviderAdapter } from './providers';
+import { ProviderError } from './providers/errors';
+import { parseAndValidateJson, verifyDiagnosticSnippet } from './responseParser';
+import { auditResultSchema, explainResultSchema, translateResultSchema } from './schemas';
 
-export interface AnalyzeWithLLMParams {
+export interface AnalyzeCodeParams {
   mode: AnalysisMode;
   code: string;
-  sourceLanguage: SourceLanguage;
-  targetLanguage: TargetLanguage;
-  llmConfig: LLMConfig;
+  sourceLanguageId: string;
+  customSourceLanguage: string;
+  targetLanguageId: string;
+  customTargetLanguage: string;
+  config: ProviderConfig;
+  signal?: AbortSignal;
 }
 
-export type AnalyzeWithLLMResponse =
+export type AnalyzeCodeResponse =
   | { mode: 'explain'; result: ExplainResult }
   | { mode: 'audit'; result: AuditResult }
   | { mode: 'translate'; result: TranslateResult };
 
-const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
-const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
+async function generateAndValidate<T>(params: {
+  config: ProviderConfig;
+  system: string;
+  user: string;
+  schema: z.ZodType<T>;
+  signal?: AbortSignal;
+}): Promise<T> {
+  const adapter = createProviderAdapter(params.config);
 
-export function getInitialLLMConfig(): LLMConfig {
-  const envKey = import.meta.env.VITE_LLM_API_KEY as string | undefined;
-  const envProvider = (import.meta.env.VITE_LLM_PROVIDER as 'gemini' | 'openai' | undefined) ?? 'gemini';
+  const attemptCall = async (userPrompt: string): Promise<string> => {
+    const res = await adapter.generate({
+      system: params.system,
+      user: userPrompt,
+      signal: params.signal,
+      jsonMode: true,
+      maxOutputTokens: 8192,
+    });
 
-  try {
-    const saved = localStorage.getItem('codelens_llm_config');
-    if (saved) {
-      const parsed = JSON.parse(saved) as Partial<LLMConfig>;
-      return {
-        enabled: Boolean(parsed.enabled && (parsed.apiKey || envKey)),
-        provider: parsed.provider === 'openai' ? 'openai' : 'gemini',
-        apiKey: parsed.apiKey ?? envKey ?? '',
-        model:
-          parsed.model ??
-          (parsed.provider === 'openai' ? DEFAULT_OPENAI_MODEL : DEFAULT_GEMINI_MODEL),
-      };
+    if (res.truncated) {
+      throw new ProviderError({
+        kind: 'truncated',
+        title: 'Response was cut off',
+        message:
+          'The model stopped because it hit the output token limit before finishing. Try analyzing a smaller snippet or switching to a model with a larger output limit.',
+        providerMessage: res.finishReason,
+      });
     }
-  } catch {
-    // Ignore storage errors
+
+    return res.text;
+  };
+
+  const firstRaw = await attemptCall(params.user);
+  const firstParsed = parseAndValidateJson(firstRaw, params.schema);
+  if (firstParsed.ok) {
+    return firstParsed.data;
   }
 
-  return {
-    enabled: Boolean(envKey),
-    provider: envProvider,
-    apiKey: envKey ?? '',
-    model: envProvider === 'openai' ? DEFAULT_OPENAI_MODEL : DEFAULT_GEMINI_MODEL,
-  };
+  // Retry ONCE with the exact validation error.
+  const repairUserPrompt = `${params.user}\n\nYour previous response could not be accepted because:\n${firstParsed.error}\n\nReturn ONLY a corrected, complete JSON object matching the required schema with no markdown fences or extra commentary.`;
+
+  const secondRaw = await attemptCall(repairUserPrompt);
+  const secondParsed = parseAndValidateJson(secondRaw, params.schema);
+  if (secondParsed.ok) {
+    return secondParsed.data;
+  }
+
+  throw new ProviderError({
+    kind: 'validation',
+    title: 'Invalid structured response from model',
+    message:
+      'The model returned malformed or schema-invalid JSON even after one repair retry. No partial or fabricated results were shown. Try again or switch models.',
+    providerMessage: secondParsed.error,
+  });
 }
 
-function buildSystemPrompt(
-  mode: AnalysisMode,
-  detectedLang: DetectedLanguage,
-  targetLang: TargetLanguage
-): string {
-  const langName = LANGUAGE_LABELS[detectedLang];
-  if (mode === 'explain') {
-    return `You are CodeLens, a senior systems engineer. Analyze the user's ${langName} code and return ONLY valid JSON with:
-{
-  "overview": "concise 1-2 sentence summary",
-  "complexityNote": "time/space complexity note",
-  "flowNodes": [{"id": "node-1", "label": "short label", "kind": "start|process|condition|loop|call|return|end", "lineRange": [1, 1], "branchLabel": "optional"}],
-  "steps": [{"stepNumber": 1, "title": "short title", "summary": "1 sentence", "detail": "concise mechanism", "lineStart": 1, "lineEnd": 1, "highlightTone": "sand|sage", "variables": [{"name": "x", "type": "int", "value": "0", "changed": true}], "activeNodeId": "node-1"}]
-}`;
-  }
+function clampLineRange(
+  start: number,
+  end: number,
+  maxLine: number
+): { lineStart: number; lineEnd: number } {
+  const lineStart = Math.max(1, Math.min(start, maxLine));
+  const lineEnd = Math.max(lineStart, Math.min(end, maxLine));
+  return { lineStart, lineEnd };
+}
+
+export async function analyzeCode(params: AnalyzeCodeParams): Promise<AnalyzeCodeResponse> {
+  const {
+    mode,
+    code,
+    sourceLanguageId,
+    customSourceLanguage,
+    targetLanguageId,
+    customTargetLanguage,
+    config,
+    signal,
+  } = params;
+
+  const sourceLanguageLabel = resolveLanguageLabel(sourceLanguageId, customSourceLanguage);
+  const targetLanguageLabel = resolveLanguageLabel(targetLanguageId, customTargetLanguage);
+  const lineCount = Math.max(1, code.replace(/\r\n/g, '\n').split('\n').length);
+
   if (mode === 'audit') {
-    return `You are CodeLens, a senior static-analysis engineer. Audit the user's ${langName} code for syntax errors, logic bugs, infinite loops, and performance warnings. Return ONLY valid JSON with:
-{
-  "healthSummary": "1 sentence summary",
-  "diagnostics": [{"id": "diag-1", "severity": "Critical Syntax|Logic Bug|Performance Warning", "title": "short title", "lineStart": 1, "lineEnd": 1, "snippet": "exact line", "rootCause": "plain-English cause", "beforeCode": "exact line(s) to replace", "afterCode": "fixed line(s)", "fixDescription": "short description"}]
-}`;
-  }
-  return `You are CodeLens, an expert polyglot compiler engineer. Translate the user's ${langName} code into idiomatic ${LANGUAGE_LABELS[targetLang]}. Return ONLY valid JSON with:
-{
-  "translatedCode": "complete idiomatic target code",
-  "notes": ["bullet 1 explaining idiomatic difference", "bullet 2", "bullet 3"]
-}`;
-}
+    const prompts = buildAuditPrompts({ code, sourceLanguageId, sourceLanguageLabel });
+    const parsed = await generateAndValidate({
+      config,
+      system: prompts.system,
+      user: prompts.user,
+      schema: auditResultSchema,
+      signal,
+    });
 
-async function callOpenAI(prompt: string, systemPrompt: string, config: LLMConfig): Promise<string> {
-  const model = config.model.trim() || DEFAULT_OPENAI_MODEL;
-  const res = await fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${config.apiKey.trim()}`,
-    },
-    body: JSON.stringify({
-      model,
-      temperature: 0.1,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: prompt },
-      ],
-    }),
-  });
-  if (!res.ok) {
-    throw new Error(`OpenAI API returned HTTP ${res.status}`);
-  }
-  const data = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-  const content = data.choices?.[0]?.message?.content;
-  if (!content) throw new Error('Empty response from OpenAI');
-  return content;
-}
+    const diagnostics = parsed.diagnostics.map((d, idx) => ({
+      ...d,
+      id: d.id || `diag-${idx + 1}`,
+      snippetMatches: verifyDiagnosticSnippet(code, d),
+      applied: false,
+    }));
 
-async function callGemini(prompt: string, systemPrompt: string, config: LLMConfig): Promise<string> {
-  const model = config.model.trim() || DEFAULT_GEMINI_MODEL;
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    model
-  )}:generateContent?key=${encodeURIComponent(config.apiKey.trim())}`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: systemPrompt }] },
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      generationConfig: {
-        temperature: 0.1,
-        responseMimeType: 'application/json',
-      },
-    }),
-  });
-  if (!res.ok) {
-    throw new Error(`Gemini API returned HTTP ${res.status}`);
-  }
-  const data = (await res.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-  };
-  const content = data.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!content) throw new Error('Empty response from Gemini');
-  return content;
-}
-
-function extractJsonObject(raw: string): Record<string, unknown> {
-  const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
-  return JSON.parse(cleaned) as Record<string, unknown>;
-}
-
-/**
- * Primary abstracted analysis service.
- * Uses the user-configured LLM endpoint (Gemini or OpenAI) when enabled with a valid API key,
- * and falls back cleanly to the deterministic local static analyzer.
- */
-export async function analyzeCodeWithLLM(
-  params: AnalyzeWithLLMParams
-): Promise<AnalyzeWithLLMResponse & { warning?: string }> {
-  const { mode, code, sourceLanguage, targetLanguage, llmConfig } = params;
-  const detectedLang = detectLanguage(code, sourceLanguage);
-
-  const runLocal = (): AnalyzeWithLLMResponse => {
-    if (mode === 'explain') {
-      return { mode: 'explain', result: generateLocalExplanation(code, detectedLang) };
-    }
-    if (mode === 'audit') {
-      return { mode: 'audit', result: generateLocalAudit(code, detectedLang) };
-    }
     return {
-      mode: 'translate',
-      result: generateLocalTranslation(code, detectedLang, targetLanguage),
+      mode: 'audit',
+      result: {
+        ...parsed,
+        diagnostics,
+      },
     };
-  };
-
-  if (!llmConfig.enabled || !llmConfig.apiKey.trim()) {
-    return runLocal();
   }
 
-  try {
-    const systemPrompt = buildSystemPrompt(mode, detectedLang, targetLanguage);
-    const numberedCode = code
-      .split('\n')
-      .map((line, i) => `${i + 1}: ${line}`)
-      .join('\n');
-    const userPrompt = `Analyze this ${LANGUAGE_LABELS[detectedLang]} code:\n\n${numberedCode}`;
-
-    const rawText =
-      llmConfig.provider === 'openai'
-        ? await callOpenAI(userPrompt, systemPrompt, llmConfig)
-        : await callGemini(userPrompt, systemPrompt, llmConfig);
-
-    const parsed = extractJsonObject(rawText);
-
-    if (mode === 'explain') {
-      const steps = Array.isArray(parsed.steps) ? (parsed.steps as ExplainResult['steps']) : [];
-      const flowNodes = Array.isArray(parsed.flowNodes)
-        ? (parsed.flowNodes as ExplainResult['flowNodes'])
-        : [];
-      if (steps.length === 0) throw new Error('LLM returned no steps');
-      return {
-        mode: 'explain',
-        result: {
-          detectedLanguage: detectedLang,
-          overview: String(parsed.overview ?? ''),
-          complexityNote: String(parsed.complexityNote ?? ''),
-          flowNodes,
-          steps,
-          engine: 'llm',
-        },
-      };
-    }
-
-    if (mode === 'audit') {
-      const diagnostics = Array.isArray(parsed.diagnostics)
-        ? (parsed.diagnostics as AuditResult['diagnostics'])
-        : [];
-      return {
-        mode: 'audit',
-        result: {
-          detectedLanguage: detectedLang,
-          healthSummary: String(parsed.healthSummary ?? 'Analysis complete.'),
-          diagnostics,
-          engine: 'llm',
-        },
-      };
-    }
+  if (mode === 'translate') {
+    const prompts = buildTranslatePrompts({
+      code,
+      sourceLanguageId,
+      sourceLanguageLabel,
+      targetLanguageLabel,
+    });
+    const parsed = await generateAndValidate({
+      config,
+      system: prompts.system,
+      user: prompts.user,
+      schema: translateResultSchema,
+      signal,
+    });
 
     return {
       mode: 'translate',
       result: {
-        sourceLanguage: detectedLang,
-        targetLanguage,
-        translatedCode: String(parsed.translatedCode ?? ''),
-        notes: Array.isArray(parsed.notes) ? parsed.notes.map(String) : [],
-        engine: 'llm',
+        sourceLanguage: parsed.sourceLanguage,
+        targetLanguage: targetLanguageLabel,
+        translatedCode: parsed.translatedCode,
+        notes: parsed.notes,
       },
     };
-  } catch (err) {
-    const local = runLocal();
-    const message = err instanceof Error ? err.message : 'LLM request failed';
-    return {
-      ...local,
-      warning: `LLM unavailable (${message}) — switched to deterministic local analyzer.`,
-    };
   }
-}
 
+  const prompts = buildExplainPrompts({ code, sourceLanguageId, sourceLanguageLabel });
+  const parsed = await generateAndValidate({
+    config,
+    system: prompts.system,
+    user: prompts.user,
+    schema: explainResultSchema,
+    signal,
+  });
+
+  const nodeIds = new Set(parsed.flowGraph.nodes.map((n) => n.id));
+  const sanitizedNodes = parsed.flowGraph.nodes.map((n) => ({
+    ...n,
+    ...clampLineRange(n.lineStart, n.lineEnd, lineCount),
+  }));
+  const sanitizedEdges = parsed.flowGraph.edges.filter(
+    (e) => nodeIds.has(e.from) && nodeIds.has(e.to)
+  );
+  const sanitizedSteps = parsed.steps.map((s) => ({
+    ...s,
+    ...clampLineRange(s.lineStart, s.lineEnd, lineCount),
+  }));
+
+  return {
+    mode: 'explain',
+    result: {
+      detectedLanguage: parsed.detectedLanguage,
+      overview: parsed.overview,
+      complexity: parsed.complexity,
+      steps: sanitizedSteps,
+      flowGraph: {
+        nodes: sanitizedNodes,
+        edges: sanitizedEdges,
+      },
+    },
+  };
+}

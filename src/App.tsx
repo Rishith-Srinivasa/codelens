@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ApiKeyModal } from './components/ApiKeyModal';
 import { AuditInspector } from './components/AuditInspector';
 import { CodeEditorPane } from './components/CodeEditorPane';
 import { ExplainInspector } from './components/ExplainInspector';
@@ -12,19 +11,44 @@ import {
   SunIcon,
   TranslateIcon,
 } from './components/Icons';
+import { SettingsModal } from './components/SettingsModal';
 import { TranslateInspector } from './components/TranslateInspector';
-import { detectLanguage } from './services/languageDetector';
-import { analyzeCodeWithLLM, getInitialLLMConfig } from './services/llmService';
+import { AUTO_LANGUAGE_ID } from './data/languages';
+import { analyzeCode } from './services/llmService';
+import {
+  getEmptyConfig,
+  isConfigReady,
+  loadSavedProviderConfig,
+  PROVIDER_META,
+  saveProviderConfig,
+} from './services/providers';
+import { ProviderError } from './services/providers/errors';
+import { applyDiagnosticPatch } from './services/responseParser';
 import type {
   AnalysisMode,
   AuditResult,
   DiagnosticItem,
   ExplainResult,
-  LLMConfig,
-  SourceLanguage,
-  TargetLanguage,
+  ModeState,
+  ProviderConfig,
   TranslateResult,
 } from './types/codelens';
+
+interface AuditUndoSnapshot {
+  previousCode: string;
+  previousAuditState: ModeState<AuditResult>;
+}
+
+const EMPTY_MODE_STATE = <T,>(): ModeState<T> => ({
+  result: null,
+  stale: false,
+  error: null,
+});
+
+function markStale<T>(prev: ModeState<T>): ModeState<T> {
+  if (!prev.result) return prev;
+  return { ...prev, stale: true };
+}
 
 export function App() {
   const [darkMode, setDarkMode] = useState<boolean>(() => {
@@ -35,29 +59,31 @@ export function App() {
     }
   });
 
-  // No preset codes: editor starts empty for user input
   const [code, setCode] = useState<string>('');
-  const [sourceLanguage, setSourceLanguage] = useState<SourceLanguage>('auto');
-  const [targetLanguage, setTargetLanguage] = useState<TargetLanguage>('python');
-  const [activeMode, setActiveMode] = useState<AnalysisMode>('explain');
-  const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
-  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [sourceLanguageId, setSourceLanguageId] = useState<string>(AUTO_LANGUAGE_ID);
+  const [customSourceLanguage, setCustomSourceLanguage] = useState<string>('');
+  const [targetLanguageId, setTargetLanguageId] = useState<string>('python');
+  const [customTargetLanguage, setCustomTargetLanguage] = useState<string>('');
 
-  const [explainResult, setExplainResult] = useState<ExplainResult | null>(null);
-  const [auditResult, setAuditResult] = useState<AuditResult | null>(null);
-  const [translateResult, setTranslateResult] = useState<TranslateResult | null>(null);
+  const [activeMode, setActiveMode] = useState<AnalysisMode>('explain');
+  const [loadingMode, setLoadingMode] = useState<AnalysisMode | null>(null);
+
+  const [explainState, setExplainState] = useState<ModeState<ExplainResult>>(EMPTY_MODE_STATE);
+  const [auditState, setAuditState] = useState<ModeState<AuditResult>>(EMPTY_MODE_STATE);
+  const [translateState, setTranslateState] = useState<ModeState<TranslateResult>>(EMPTY_MODE_STATE);
+  const [auditUndoStack, setAuditUndoStack] = useState<AuditUndoSnapshot[]>([]);
 
   const [activeStepIndex, setActiveStepIndex] = useState<number>(0);
   const [isAutoPlaying, setIsAutoPlaying] = useState<boolean>(false);
-  const [focusedDiagLine, setFocusedDiagLine] = useState<number | null>(null);
+  const [focusedRange, setFocusedRange] = useState<{ start: number; end: number } | null>(null);
 
-  const [llmConfig, setLlmConfig] = useState<LLMConfig>(getInitialLLMConfig);
-  const [isApiModalOpen, setIsApiModalOpen] = useState<boolean>(false);
+  const [providerConfig, setProviderConfig] = useState<ProviderConfig>(loadSavedProviderConfig);
+  const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
 
-  // Split-pane ratio (45% editor / 55% inspector on desktop)
   const [splitPercent, setSplitPercent] = useState<number>(45);
   const containerRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef<boolean>(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -73,119 +99,252 @@ export function App() {
     }
   }, [darkMode]);
 
-  const detectedLanguage = useMemo(
-    () => detectLanguage(code, sourceLanguage),
-    [code, sourceLanguage]
-  );
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
-  // Clear stale analysis highlights when code empties
+  const canRun = useMemo(() => isConfigReady(providerConfig), [providerConfig]);
+  const hasCode = code.trim().length > 0;
+
+  const markAllStale = useCallback(() => {
+    setExplainState((prev) => markStale(prev));
+    setAuditState((prev) => markStale(prev));
+    setTranslateState((prev) => markStale(prev));
+    setIsAutoPlaying(false);
+    setFocusedRange(null);
+  }, []);
+
   const handleCodeChange = (next: string) => {
     setCode(next);
-    setFocusedDiagLine(null);
+    setFocusedRange(null);
+    setIsAutoPlaying(false);
     if (!next.trim()) {
-      setExplainResult(null);
-      setAuditResult(null);
-      setTranslateResult(null);
-      setIsAutoPlaying(false);
+      setExplainState(EMPTY_MODE_STATE());
+      setAuditState(EMPTY_MODE_STATE());
+      setTranslateState(EMPTY_MODE_STATE());
+      setAuditUndoStack([]);
+      return;
+    }
+    setExplainState((prev) => markStale(prev));
+    setAuditState((prev) => markStale(prev));
+    setTranslateState((prev) => markStale(prev));
+  };
+
+  const handleSourceLanguageChange = (id: string) => {
+    setSourceLanguageId(id);
+    markAllStale();
+  };
+
+  const handleCustomSourceLanguageChange = (custom: string) => {
+    setCustomSourceLanguage(custom);
+    markAllStale();
+  };
+
+  const handleTargetLanguageChange = (id: string) => {
+    setTargetLanguageId(id);
+    setTranslateState((prev) => markStale(prev));
+  };
+
+  const handleCustomTargetLanguageChange = (custom: string) => {
+    setCustomTargetLanguage(custom);
+    setTranslateState((prev) => markStale(prev));
+  };
+
+  const handleSaveConfig = (next: ProviderConfig) => {
+    const modelOrProviderChanged =
+      next.provider !== providerConfig.provider ||
+      next.model !== providerConfig.model ||
+      next.customBaseUrl !== providerConfig.customBaseUrl;
+    saveProviderConfig(next);
+    setProviderConfig(next);
+    if (modelOrProviderChanged) {
+      markAllStale();
     }
   };
 
-  // Run analysis for the selected mode
+  const handleClearConfig = () => {
+    setProviderConfig(getEmptyConfig());
+    markAllStale();
+  };
+
+  const handleCancel = useCallback(() => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setLoadingMode(null);
+  }, []);
+
   const runAnalysis = useCallback(
-    async (mode: AnalysisMode, overrideTargetLang?: TargetLanguage) => {
+    async (mode: AnalysisMode) => {
       setActiveMode(mode);
       setIsAutoPlaying(false);
-      setFocusedDiagLine(null);
+      setFocusedRange(null);
 
-      if (!code.trim()) return;
-
-      setIsAnalyzing(true);
-      setStatusNotice(null);
-
-      const response = await analyzeCodeWithLLM({
-        mode,
-        code,
-        sourceLanguage,
-        targetLanguage: overrideTargetLang ?? targetLanguage,
-        llmConfig,
-      });
-
-      if (response.warning) {
-        setStatusNotice(response.warning);
+      if (!code.trim() || !isConfigReady(providerConfig)) {
+        if (!isConfigReady(providerConfig)) {
+          setIsSettingsOpen(true);
+        }
+        return;
       }
 
-      if (response.mode === 'explain') {
-        setExplainResult(response.result);
-        setActiveStepIndex(0);
-      } else if (response.mode === 'audit') {
-        setAuditResult(response.result);
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      setLoadingMode(mode);
+
+      if (mode === 'explain') {
+        setExplainState((prev) => ({ ...prev, error: null }));
+      } else if (mode === 'audit') {
+        setAuditState((prev) => ({ ...prev, error: null }));
       } else {
-        setTranslateResult(response.result);
+        setTranslateState((prev) => ({ ...prev, error: null }));
       }
 
-      setIsAnalyzing(false);
+      try {
+        const response = await analyzeCode({
+          mode,
+          code,
+          sourceLanguageId,
+          customSourceLanguage,
+          targetLanguageId,
+          customTargetLanguage,
+          config: providerConfig,
+          signal: controller.signal,
+        });
+
+        if (controller.signal.aborted) return;
+
+        if (response.mode === 'explain') {
+          setExplainState({ result: response.result, stale: false, error: null });
+          setActiveStepIndex(0);
+        } else if (response.mode === 'audit') {
+          setAuditState({ result: response.result, stale: false, error: null });
+        } else {
+          setTranslateState({ result: response.result, stale: false, error: null });
+        }
+      } catch (err) {
+        if (controller.signal.aborted) return;
+
+        const mappedError =
+          err instanceof ProviderError
+            ? {
+                kind: err.kind,
+                title: err.title,
+                message: err.message,
+                providerMessage: err.providerMessage,
+              }
+            : {
+                kind: 'unknown' as const,
+                title: 'Unexpected error',
+                message: err instanceof Error ? err.message : 'Analysis failed.',
+              };
+
+        if (mappedError.kind === 'aborted') return;
+
+        if (mode === 'explain') {
+          setExplainState({ result: null, stale: false, error: mappedError });
+        } else if (mode === 'audit') {
+          setAuditState({ result: null, stale: false, error: mappedError });
+        } else {
+          setTranslateState({ result: null, stale: false, error: mappedError });
+        }
+      } finally {
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+          setLoadingMode(null);
+        }
+      }
     },
-    [code, sourceLanguage, targetLanguage, llmConfig]
+    [
+      code,
+      sourceLanguageId,
+      customSourceLanguage,
+      targetLanguageId,
+      customTargetLanguage,
+      providerConfig,
+    ]
   );
 
-  // Auto-play step progression in Mode 1
+  // Auto-play step progression in Explain mode
   useEffect(() => {
-    if (!isAutoPlaying || activeMode !== 'explain' || !explainResult) return;
-    const total = explainResult.steps.length;
-    if (total === 0) return;
+    const steps = explainState.result?.steps;
+    if (!isAutoPlaying || activeMode !== 'explain' || !steps || steps.length <= 1) return;
 
     const timer = window.setInterval(() => {
       setActiveStepIndex((prev) => {
-        if (prev + 1 >= total) {
+        if (prev + 1 >= steps.length) {
           setIsAutoPlaying(false);
           return prev;
         }
         return prev + 1;
       });
-    }, 1600);
+    }, 1700);
 
     return () => window.clearInterval(timer);
-  }, [isAutoPlaying, activeMode, explainResult]);
+  }, [isAutoPlaying, activeMode, explainState.result]);
 
-  // Apply one-click diagnostic fix to editor
+  // Apply verified diagnostic fix to ONLY its line range, support Undo, and mark other results stale
   const handleApplyFix = (diag: DiagnosticItem) => {
-    const lines = code.split('\n');
-    const startIdx = Math.max(0, diag.lineStart - 1);
-    const endIdx = Math.max(startIdx, diag.lineEnd - 1);
-    const targetSlice = lines.slice(startIdx, endIdx + 1).join('\n');
+    const nextCode = applyDiagnosticPatch(code, diag);
+    if (nextCode === null) return;
 
-    let nextCode = code;
-    if (targetSlice.trim() === diag.beforeCode.trim()) {
-      const replacementLines = diag.afterCode.split('\n');
-      lines.splice(startIdx, endIdx - startIdx + 1, ...replacementLines);
-      nextCode = lines.join('\n');
-    } else if (code.includes(diag.beforeCode)) {
-      nextCode = code.replace(diag.beforeCode, diag.afterCode);
-    }
+    const snapshot: AuditUndoSnapshot = {
+      previousCode: code,
+      previousAuditState: auditState,
+    };
 
+    const oldSpan = diag.lineEnd - diag.lineStart + 1;
+    const newSpan = diag.replacement.replace(/\r\n/g, '\n').split('\n').length;
+    const delta = newSpan - oldSpan;
+
+    setAuditUndoStack((prev) => [...prev, snapshot]);
     setCode(nextCode);
-    setFocusedDiagLine(diag.lineStart);
-    setAuditResult((prev) =>
-      prev
-        ? {
-            ...prev,
-            diagnostics: prev.diagnostics.map((d) =>
-              d.id === diag.id ? { ...d, applied: true } : d
-            ),
-          }
-        : prev
-    );
+    setFocusedRange({ start: diag.lineStart, end: diag.lineStart + newSpan - 1 });
+
+    // Shift subsequent diagnostics so multiple fixes in one review stay aligned
+    setAuditState((prev) => {
+      if (!prev.result) return prev;
+      return {
+        ...prev,
+        result: {
+          ...prev.result,
+          diagnostics: prev.result.diagnostics.map((d) => {
+            if (d.id === diag.id) {
+              return { ...d, applied: true };
+            }
+            if (!d.applied && d.lineStart > diag.lineEnd) {
+              return {
+                ...d,
+                lineStart: d.lineStart + delta,
+                lineEnd: d.lineEnd + delta,
+              };
+            }
+            return d;
+          }),
+        },
+      };
+    });
+
+    // Mark other mode results stale because the code changed
+    setExplainState((prev) => markStale(prev));
+    setTranslateState((prev) => markStale(prev));
   };
 
-  // Re-run translation immediately if user changes target language while code is present
-  const handleChangeTargetLanguage = (nextLang: TargetLanguage) => {
-    setTargetLanguage(nextLang);
-    if (code.trim()) {
-      void runAnalysis('translate', nextLang);
-    }
+  const handleUndoFix = () => {
+    setAuditUndoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setCode(last.previousCode);
+      setAuditState(last.previousAuditState);
+      setFocusedRange(null);
+      setExplainState((e) => markStale(e));
+      setTranslateState((t) => markStale(t));
+      return prev.slice(0, -1);
+    });
   };
 
-  // Resizable desktop divider drag handlers
+  // Resizable desktop divider
   useEffect(() => {
     const onMouseMove = (e: MouseEvent) => {
       if (!draggingRef.current || !containerRef.current) return;
@@ -206,27 +365,51 @@ export function App() {
   }, []);
 
   const activeHighlightRange = useMemo(() => {
-    if (activeMode === 'explain' && explainResult && explainResult.steps[activeStepIndex]) {
-      const step = explainResult.steps[activeStepIndex];
+    if (focusedRange) {
+      return { start: focusedRange.start, end: focusedRange.end, tone: 'sand' as const };
+    }
+    if (
+      activeMode === 'explain' &&
+      explainState.result &&
+      explainState.result.steps[activeStepIndex]
+    ) {
+      const step = explainState.result.steps[activeStepIndex];
       return {
         start: step.lineStart,
         end: step.lineEnd,
-        tone: step.highlightTone,
-      };
-    }
-    if (activeMode === 'audit' && focusedDiagLine !== null) {
-      return {
-        start: focusedDiagLine,
-        end: focusedDiagLine,
-        tone: 'sand' as const,
+        tone: 'sage' as const,
       };
     }
     return null;
-  }, [activeMode, explainResult, activeStepIndex, focusedDiagLine]);
+  }, [activeMode, explainState.result, activeStepIndex, focusedRange]);
+
+  const detectedLanguageLabel = useMemo(() => {
+    if (activeMode === 'explain' && explainState.result) return explainState.result.detectedLanguage;
+    if (activeMode === 'audit' && auditState.result) return auditState.result.detectedLanguage;
+    if (activeMode === 'translate' && translateState.result) {
+      return translateState.result.sourceLanguage;
+    }
+    return (
+      explainState.result?.detectedLanguage ??
+      auditState.result?.detectedLanguage ??
+      translateState.result?.sourceLanguage
+    );
+  }, [activeMode, explainState.result, auditState.result, translateState.result]);
+
+  const highlightLanguageHint =
+    sourceLanguageId === AUTO_LANGUAGE_ID
+      ? detectedLanguageLabel ?? ''
+      : sourceLanguageId === 'other'
+        ? customSourceLanguage
+        : sourceLanguageId;
+
+  const settingsLabel = canRun
+    ? `${PROVIDER_META[providerConfig.provider].label} · ${providerConfig.model}`
+    : 'Configure API Key';
 
   return (
     <div className="flex min-h-screen flex-col bg-editorial-paper text-editorial-ink dark:bg-editorial-darkBg dark:text-editorial-darkText lg:h-screen lg:overflow-hidden">
-      {/* Editorial Top Header */}
+      {/* Header */}
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-editorial-border bg-editorial-surface px-5 py-3 dark:border-editorial-darkBorder dark:bg-editorial-darkSurface">
         <div className="flex items-center gap-3">
           <div className="flex h-8 w-8 items-center justify-center rounded-md border border-editorial-border bg-editorial-paper text-editorial-ink dark:border-editorial-darkBorder dark:bg-editorial-darkBg dark:text-editorial-darkText">
@@ -237,7 +420,7 @@ export function App() {
               CodeLens
             </h1>
             <p className="text-[11px] text-editorial-muted dark:text-editorial-darkMuted">
-              Code Analysis, Visualization &amp; Translation Studio
+              Explain &amp; Visualize · Audit &amp; Fix · Translate
             </p>
           </div>
         </div>
@@ -245,42 +428,34 @@ export function App() {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setIsApiModalOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-md border border-editorial-border bg-editorial-paper px-2.5 py-1.5 text-xs font-medium text-editorial-slate hover:bg-editorial-stone dark:border-editorial-darkBorder dark:bg-editorial-darkBg dark:text-editorial-darkMuted dark:hover:bg-editorial-darkElevated"
+            onClick={() => setIsSettingsOpen(true)}
+            className={`inline-flex max-w-[260px] items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-editorial-slate/25 ${
+              canRun
+                ? 'border-editorial-border bg-editorial-paper text-editorial-slate hover:bg-editorial-stone dark:border-editorial-darkBorder dark:bg-editorial-darkBg dark:text-editorial-darkMuted dark:hover:bg-editorial-darkElevated'
+                : 'border-amber-300 bg-accent-ochreBg text-accent-ochre hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300'
+            }`}
           >
-            <KeyIcon className="h-3.5 w-3.5" />
-            <span>
-              {llmConfig.enabled && llmConfig.apiKey
-                ? `${llmConfig.provider === 'openai' ? 'OpenAI' : 'Gemini'} Connected`
-                : 'Local Engine'}
-            </span>
+            <KeyIcon className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">{settingsLabel}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setDarkMode((d) => !d)}
-            aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
-            className="inline-flex items-center gap-1.5 rounded-md border border-editorial-border bg-editorial-surface px-2.5 py-1.5 text-xs font-medium text-editorial-slate hover:bg-editorial-stone dark:border-editorial-darkBorder dark:bg-editorial-darkSurface dark:text-editorial-darkMuted dark:hover:bg-editorial-darkElevated"
+            aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
+            className="inline-flex items-center gap-1.5 rounded-md border border-editorial-border bg-editorial-surface px-2.5 py-1.5 text-xs font-medium text-editorial-slate hover:bg-editorial-stone focus:outline-none focus:ring-2 focus:ring-editorial-slate/25 dark:border-editorial-darkBorder dark:bg-editorial-darkSurface dark:text-editorial-darkMuted dark:hover:bg-editorial-darkElevated"
           >
             {darkMode ? <SunIcon className="h-3.5 w-3.5" /> : <MoonIcon className="h-3.5 w-3.5" />}
-            <span className="hidden sm:inline">{darkMode ? 'Paper Light' : 'Slate Dark'}</span>
+            <span className="hidden sm:inline">{darkMode ? 'Paper' : 'Slate'}</span>
           </button>
         </div>
       </header>
 
-      {/* Optional Warning / Fallback Banner */}
-      {statusNotice && (
-        <div className="border-b border-amber-200 bg-accent-ochreBg px-5 py-2 text-xs text-accent-ochre dark:border-amber-900/60 dark:bg-amber-950/35 dark:text-amber-300">
-          {statusNotice}
-        </div>
-      )}
-
-      {/* Main Split-Pane Workspace */}
+      {/* Main 45/55 Split Workspace (stacked on mobile) */}
       <main
         ref={containerRef}
         className="flex flex-1 flex-col gap-3 p-3 sm:p-4 lg:flex-row lg:gap-0 lg:overflow-hidden"
       >
-        {/* Left / Top Pane: Code Workspace */}
         <div
           className="flex min-h-[380px] flex-col lg:h-full lg:min-h-0"
           style={{ flexBasis: `${splitPercent}%` }}
@@ -288,15 +463,21 @@ export function App() {
           <CodeEditorPane
             code={code}
             onChangeCode={handleCodeChange}
-            sourceLanguage={sourceLanguage}
-            detectedLanguage={detectedLanguage}
-            onChangeLanguage={setSourceLanguage}
+            sourceLanguageId={sourceLanguageId}
+            customSourceLanguage={customSourceLanguage}
+            detectedLanguageLabel={detectedLanguageLabel}
+            onChangeSourceLanguage={handleSourceLanguageChange}
+            onChangeCustomSourceLanguage={handleCustomSourceLanguageChange}
             activeMode={activeMode}
             onRunMode={(mode) => void runAnalysis(mode)}
-            isAnalyzing={isAnalyzing}
+            onCancel={handleCancel}
+            isAnalyzing={loadingMode !== null}
+            canRun={canRun}
+            onOpenSettings={() => setIsSettingsOpen(true)}
             activeHighlightRange={activeHighlightRange}
-            diagnostics={auditResult?.diagnostics ?? []}
-            onSelectDiagnosticLine={(ln) => setFocusedDiagLine(ln)}
+            diagnostics={auditState.result?.diagnostics ?? []}
+            onSelectDiagnosticLine={(ln) => setFocusedRange({ start: ln, end: ln })}
+            highlightLanguageHint={highlightLanguageHint}
           />
         </div>
 
@@ -305,43 +486,54 @@ export function App() {
           role="separator"
           aria-orientation="vertical"
           aria-label="Resize editor and inspector panes"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowLeft') setSplitPercent((p) => Math.max(30, p - 2));
+            if (e.key === 'ArrowRight') setSplitPercent((p) => Math.min(65, p + 2));
+          }}
           onMouseDown={() => {
             draggingRef.current = true;
           }}
-          className="hidden w-3 shrink-0 cursor-col-resize items-center justify-center lg:flex"
+          className="hidden w-3 shrink-0 cursor-col-resize items-center justify-center focus:outline-none lg:flex"
         >
           <div className="h-10 w-1 rounded-full bg-editorial-border transition-colors hover:bg-editorial-muted dark:bg-editorial-darkBorder dark:hover:bg-editorial-darkMuted" />
         </div>
 
-        {/* Right / Bottom Pane: Visual Inspector */}
+        {/* Right / Bottom Pane: Inspector */}
         <section
-          aria-label="Visual Inspector"
+          aria-label="Analysis inspector"
           className="flex min-h-[420px] flex-1 flex-col overflow-hidden rounded-lg border border-editorial-border bg-editorial-surface shadow-flat dark:border-editorial-darkBorder dark:bg-editorial-darkSurface lg:h-full lg:min-h-0"
         >
           {/* Inspector Mode Tabs */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-editorial-border px-4 py-2 dark:border-editorial-darkBorder">
-            <div className="flex items-center gap-1" role="tablist">
+            <div className="flex flex-wrap items-center gap-1" role="tablist" aria-label="Studio modes">
               <button
                 type="button"
                 role="tab"
                 aria-selected={activeMode === 'explain'}
-                onClick={() => (code.trim() ? void runAnalysis('explain') : setActiveMode('explain'))}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                onClick={() => {
+                  setActiveMode('explain');
+                  setFocusedRange(null);
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-editorial-slate/25 ${
                   activeMode === 'explain'
                     ? 'bg-editorial-stone text-editorial-ink dark:bg-editorial-darkElevated dark:text-editorial-darkText'
                     : 'text-editorial-muted hover:text-editorial-ink dark:text-editorial-darkMuted dark:hover:text-editorial-darkText'
                 }`}
               >
                 <SparkFlowIcon className="h-3.5 w-3.5" />
-                <span>Execution &amp; Flow</span>
+                <span>Explain &amp; Visualize</span>
               </button>
 
               <button
                 type="button"
                 role="tab"
                 aria-selected={activeMode === 'audit'}
-                onClick={() => (code.trim() ? void runAnalysis('audit') : setActiveMode('audit'))}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                onClick={() => {
+                  setActiveMode('audit');
+                  setFocusedRange(null);
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-editorial-slate/25 ${
                   activeMode === 'audit'
                     ? 'bg-editorial-stone text-editorial-ink dark:bg-editorial-darkElevated dark:text-editorial-darkText'
                     : 'text-editorial-muted hover:text-editorial-ink dark:text-editorial-darkMuted dark:hover:text-editorial-darkText'
@@ -355,10 +547,11 @@ export function App() {
                 type="button"
                 role="tab"
                 aria-selected={activeMode === 'translate'}
-                onClick={() =>
-                  code.trim() ? void runAnalysis('translate') : setActiveMode('translate')
-                }
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                onClick={() => {
+                  setActiveMode('translate');
+                  setFocusedRange(null);
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-editorial-slate/25 ${
                   activeMode === 'translate'
                     ? 'bg-editorial-stone text-editorial-ink dark:bg-editorial-darkElevated dark:text-editorial-darkText'
                     : 'text-editorial-muted hover:text-editorial-ink dark:text-editorial-darkMuted dark:hover:text-editorial-darkText'
@@ -369,9 +562,9 @@ export function App() {
               </button>
             </div>
 
-            {isAnalyzing && (
+            {loadingMode && (
               <span className="font-mono text-[11px] text-editorial-muted dark:text-editorial-darkMuted">
-                Analyzing...
+                Running {loadingMode}…
               </span>
             )}
           </div>
@@ -380,42 +573,66 @@ export function App() {
           <div className="flex-1 overflow-hidden">
             {activeMode === 'explain' && (
               <ExplainInspector
-                result={explainResult}
+                state={explainState}
+                isLoading={loadingMode === 'explain'}
+                canRun={canRun}
+                hasCode={hasCode}
                 activeStepIndex={activeStepIndex}
                 onSelectStep={(idx) => {
                   setIsAutoPlaying(false);
+                  setFocusedRange(null);
                   setActiveStepIndex(idx);
+                }}
+                onSelectLineRange={(start, end) => {
+                  setIsAutoPlaying(false);
+                  setFocusedRange({ start, end });
                 }}
                 isAutoPlaying={isAutoPlaying}
                 onToggleAutoPlay={() => setIsAutoPlaying((p) => !p)}
+                onRun={() => void runAnalysis('explain')}
+                onOpenSettings={() => setIsSettingsOpen(true)}
               />
             )}
 
             {activeMode === 'audit' && (
               <AuditInspector
-                result={auditResult}
+                state={auditState}
+                isLoading={loadingMode === 'audit'}
+                canRun={canRun}
+                hasCode={hasCode}
+                undoCount={auditUndoStack.length}
+                onUndo={handleUndoFix}
                 onApplyFix={handleApplyFix}
-                onFocusLine={(ln) => setFocusedDiagLine(ln)}
+                onFocusRange={(start, end) => setFocusedRange({ start, end })}
+                onRun={() => void runAnalysis('audit')}
+                onOpenSettings={() => setIsSettingsOpen(true)}
               />
             )}
 
             {activeMode === 'translate' && (
               <TranslateInspector
-                result={translateResult}
-                targetLanguage={targetLanguage}
-                onChangeTargetLanguage={handleChangeTargetLanguage}
-                hasSourceCode={Boolean(code.trim())}
+                state={translateState}
+                isLoading={loadingMode === 'translate'}
+                canRun={canRun}
+                hasCode={hasCode}
+                targetLanguageId={targetLanguageId}
+                customTargetLanguage={customTargetLanguage}
+                onChangeTargetLanguage={handleTargetLanguageChange}
+                onChangeCustomTargetLanguage={handleCustomTargetLanguageChange}
+                onRun={() => void runAnalysis('translate')}
+                onOpenSettings={() => setIsSettingsOpen(true)}
               />
             )}
           </div>
         </section>
       </main>
 
-      <ApiKeyModal
-        open={isApiModalOpen}
-        config={llmConfig}
-        onClose={() => setIsApiModalOpen(false)}
-        onSave={setLlmConfig}
+      <SettingsModal
+        open={isSettingsOpen}
+        config={providerConfig}
+        onClose={() => setIsSettingsOpen(false)}
+        onSave={handleSaveConfig}
+        onClear={handleClearConfig}
       />
     </div>
   );

@@ -1,5 +1,3 @@
-import type { DetectedLanguage, TargetLanguage } from '../types/codelens';
-
 export type TokenKind =
   | 'keyword'
   | 'type'
@@ -16,9 +14,7 @@ export interface HighlightToken {
   kind: TokenKind;
 }
 
-type HighlightLang = DetectedLanguage | TargetLanguage;
-
-const KEYWORDS_BY_LANG: Record<HighlightLang, Set<string>> = {
+const KEYWORDS_BY_LANG: Record<string, Set<string>> = {
   c: new Set([
     'auto', 'break', 'case', 'const', 'continue', 'default', 'do', 'else', 'enum',
     'extern', 'for', 'goto', 'if', 'inline', 'register', 'restrict', 'return',
@@ -87,9 +83,24 @@ const KEYWORDS_BY_LANG: Record<HighlightLang, Set<string>> = {
     'static', 'struct', 'switch', 'this', 'throw', 'true', 'try', 'using', 'var',
     'virtual', 'while',
   ]),
+  ruby: new Set([
+    'BEGIN', 'END', 'alias', 'and', 'begin', 'break', 'case', 'class', 'def', 'do',
+    'else', 'elsif', 'end', 'ensure', 'false', 'for', 'if', 'in', 'module', 'next',
+    'nil', 'not', 'or', 'redo', 'rescue', 'retry', 'return', 'self', 'super', 'then',
+    'true', 'undef', 'unless', 'until', 'when', 'while', 'yield',
+  ]),
+  bash: new Set([
+    'if', 'then', 'else', 'elif', 'fi', 'for', 'in', 'do', 'done', 'while', 'until',
+    'case', 'esac', 'function', 'return', 'local', 'export', 'readonly', 'echo', 'exit',
+  ]),
+  haskell: new Set([
+    'case', 'class', 'data', 'default', 'deriving', 'do', 'else', 'if', 'import',
+    'in', 'infix', 'infixl', 'infixr', 'instance', 'let', 'module', 'newtype', 'of',
+    'then', 'type', 'where',
+  ]),
 };
 
-const TYPES_BY_LANG: Record<HighlightLang, Set<string>> = {
+const TYPES_BY_LANG: Record<string, Set<string>> = {
   c: new Set([
     'void', 'char', 'short', 'int', 'long', 'float', 'double', 'signed', 'unsigned',
     'size_t', 'ssize_t', 'uint8_t', 'uint16_t', 'uint32_t', 'uint64_t', 'int32_t',
@@ -110,28 +121,47 @@ const TYPES_BY_LANG: Record<HighlightLang, Set<string>> = {
   csharp: new Set(['void', 'bool', 'byte', 'char', 'decimal', 'double', 'float', 'int', 'long', 'object', 'short', 'string', 'List', 'Dictionary', 'Task']),
 };
 
-export function tokenizeLine(line: string, lang: HighlightLang): HighlightToken[] {
-  const tokens: HighlightToken[] = [];
+function normalizeLang(lang: string): string {
+  const lower = lang.trim().toLowerCase();
+  if (lower === 'c++' || lower === 'cc' || lower === 'hpp') return 'cpp';
+  if (lower === 'c#') return 'csharp';
+  if (lower === 'py' || lower === 'python3') return 'python';
+  if (lower === 'js') return 'javascript';
+  if (lower === 'ts') return 'typescript';
+  if (lower === 'rs') return 'rust';
+  if (lower === 'sh' || lower === 'zsh' || lower === 'shell' || lower === 'bash / shell') return 'bash';
+  if (lower === 'rb') return 'ruby';
+  return lower;
+}
+
+export function tokenizeLine(line: string, langInput: string): HighlightToken[] {
   if (!line) return [{ text: '', kind: 'plain' }];
 
+  const lang = normalizeLang(langInput);
+  const keywords = KEYWORDS_BY_LANG[lang];
+  const types = TYPES_BY_LANG[lang];
+
+  // For unknown languages (or auto before analysis), keep clean plain text so we never mis-highlight.
+  if (!keywords) {
+    return [{ text: line, kind: 'plain' }];
+  }
+
+  const hashCommentLang = lang === 'python' || lang === 'ruby' || lang === 'bash';
+  const dashCommentLang = lang === 'sql' || lang === 'haskell';
+  const tokens: HighlightToken[] = [];
   const trimmed = line.trimStart();
 
-  // Preprocessor directives for C / C++
   if ((lang === 'c' || lang === 'cpp') && trimmed.startsWith('#')) {
     return [{ text: line, kind: 'preprocessor' }];
   }
 
-  // Whole-line comments
   if (
-    (lang === 'python' && trimmed.startsWith('#')) ||
-    (lang === 'sql' && trimmed.startsWith('--')) ||
-    trimmed.startsWith('//')
+    (hashCommentLang && trimmed.startsWith('#')) ||
+    (dashCommentLang && trimmed.startsWith('--')) ||
+    (!hashCommentLang && !dashCommentLang && trimmed.startsWith('//'))
   ) {
     return [{ text: line, kind: 'comment' }];
   }
-
-  const keywords = KEYWORDS_BY_LANG[lang] ?? KEYWORDS_BY_LANG.javascript;
-  const types = TYPES_BY_LANG[lang] ?? TYPES_BY_LANG.javascript;
 
   let i = 0;
   const len = line.length;
@@ -139,30 +169,26 @@ export function tokenizeLine(line: string, lang: HighlightLang): HighlightToken[
   while (i < len) {
     const ch = line[i];
 
-    // Inline comments
     if (
-      (lang !== 'python' && lang !== 'sql' && ch === '/' && line[i + 1] === '/') ||
-      (lang === 'python' && ch === '#') ||
-      (lang === 'sql' && ch === '-' && line[i + 1] === '-')
+      (!hashCommentLang && !dashCommentLang && ch === '/' && line[i + 1] === '/') ||
+      (hashCommentLang && ch === '#') ||
+      (dashCommentLang && ch === '-' && line[i + 1] === '-')
     ) {
       tokens.push({ text: line.slice(i), kind: 'comment' });
       break;
     }
 
-    // Block comment snippet on same line
-    if (lang !== 'python' && ch === '/' && line[i + 1] === '*') {
+    if (!hashCommentLang && ch === '/' && line[i + 1] === '*') {
       const endIdx = line.indexOf('*/', i + 2);
       if (endIdx !== -1) {
         tokens.push({ text: line.slice(i, endIdx + 2), kind: 'comment' });
         i = endIdx + 2;
         continue;
-      } else {
-        tokens.push({ text: line.slice(i), kind: 'comment' });
-        break;
       }
+      tokens.push({ text: line.slice(i), kind: 'comment' });
+      break;
     }
 
-    // Strings
     if (ch === '"' || ch === "'" || ch === '`') {
       const quote = ch;
       let j = i + 1;
@@ -182,7 +208,6 @@ export function tokenizeLine(line: string, lang: HighlightLang): HighlightToken[
       continue;
     }
 
-    // Numbers
     if (/[0-9]/.test(ch) && (i === 0 || !/[A-Za-z0-9_]/.test(line[i - 1]))) {
       let j = i;
       while (j < len && /[0-9a-fA-FxXbB._]/.test(line[j])) j++;
@@ -191,7 +216,6 @@ export function tokenizeLine(line: string, lang: HighlightLang): HighlightToken[
       continue;
     }
 
-    // Identifiers / Keywords / Types / Functions
     if (/[A-Za-z_]/.test(ch)) {
       let j = i;
       while (j < len && /[A-Za-z0-9_!]/.test(line[j])) j++;
@@ -200,7 +224,7 @@ export function tokenizeLine(line: string, lang: HighlightLang): HighlightToken[
 
       if (keywords.has(lookup)) {
         tokens.push({ text: word, kind: 'keyword' });
-      } else if (types.has(lookup) || types.has(word)) {
+      } else if (types?.has(lookup) || types?.has(word)) {
         tokens.push({ text: word, kind: 'type' });
       } else if (line[j] === '(') {
         tokens.push({ text: word, kind: 'function' });
@@ -211,7 +235,6 @@ export function tokenizeLine(line: string, lang: HighlightLang): HighlightToken[
       continue;
     }
 
-    // Operators & punctuation
     if (/[+\-*/%=<>!&|^~?:]/.test(ch)) {
       let j = i + 1;
       while (j < len && /[+\-*/%=<>!&|^~?:]/.test(line[j])) j++;
@@ -220,7 +243,6 @@ export function tokenizeLine(line: string, lang: HighlightLang): HighlightToken[
       continue;
     }
 
-    // Whitespace or other punctuation
     let j = i + 1;
     while (j < len && !/[A-Za-z0-9_"'`+\-*/%=<>!&|^~?:#]/.test(line[j])) {
       j++;
@@ -237,10 +259,9 @@ export const TOKEN_CLASS_MAP: Record<TokenKind, string> = {
   type: 'text-[#0F766E] dark:text-[#5EEAD4]',
   string: 'text-[#3F6212] dark:text-[#A3E635]',
   number: 'text-[#B45309] dark:text-[#FBBF24]',
-  comment: 'text-[#64748B] dark:text-[#64748B] italic',
+  comment: 'text-[#64748B] dark:text-[#7C8B9E] italic',
   function: 'text-[#1D4ED8] dark:text-[#7DD3FC]',
   preprocessor: 'text-[#9A3412] dark:text-[#FCA5A5]',
   operator: 'text-[#475569] dark:text-[#94A3B8]',
   plain: 'text-[#1E293B] dark:text-[#E2E8F0]',
 };
-

@@ -1,29 +1,53 @@
-export type SourceLanguage =
-  | 'auto'
-  | 'c'
-  | 'cpp'
-  | 'python'
-  | 'javascript'
-  | 'typescript'
-  | 'java'
-  | 'go'
-  | 'rust'
-  | 'sql';
-
-export type DetectedLanguage = Exclude<SourceLanguage, 'auto'>;
-
-export type TargetLanguage =
-  | 'c'
-  | 'cpp'
-  | 'python'
-  | 'javascript'
-  | 'typescript'
-  | 'java'
-  | 'go'
-  | 'rust'
-  | 'csharp';
+export type ProviderId = 'gemini' | 'openai' | 'anthropic' | 'openrouter' | 'custom';
 
 export type AnalysisMode = 'explain' | 'audit' | 'translate';
+
+export interface ProviderConfig {
+  provider: ProviderId;
+  apiKey: string;
+  model: string;
+  customBaseUrl: string;
+  rememberOnDevice: boolean;
+}
+
+export interface ProviderModel {
+  id: string;
+  label: string;
+  contextLength?: number;
+}
+
+export interface GenerateRequest {
+  system: string;
+  user: string;
+  signal?: AbortSignal;
+  jsonMode?: boolean;
+  maxOutputTokens?: number;
+}
+
+export interface GenerateResult {
+  text: string;
+  truncated: boolean;
+  finishReason?: string;
+}
+
+export interface ProviderAdapter {
+  readonly id: ProviderId;
+  generate(request: GenerateRequest): Promise<GenerateResult>;
+  listModels(signal?: AbortSignal): Promise<ProviderModel[]>;
+}
+
+export type ProviderErrorKind =
+  | 'auth'
+  | 'quota'
+  | 'model'
+  | 'rate_limit'
+  | 'network_cors'
+  | 'timeout'
+  | 'aborted'
+  | 'truncated'
+  | 'validation'
+  | 'server'
+  | 'unknown';
 
 export interface VariableState {
   name: string;
@@ -32,12 +56,32 @@ export interface VariableState {
   changed?: boolean;
 }
 
+export type FlowNodeKind =
+  | 'start'
+  | 'process'
+  | 'condition'
+  | 'loop'
+  | 'call'
+  | 'return'
+  | 'end';
+
 export interface FlowNode {
   id: string;
   label: string;
-  kind: 'start' | 'process' | 'condition' | 'loop' | 'call' | 'return' | 'end';
-  lineRange: [number, number];
-  branchLabel?: string;
+  kind: FlowNodeKind;
+  lineStart: number;
+  lineEnd: number;
+}
+
+export interface FlowEdge {
+  from: string;
+  to: string;
+  label?: string;
+}
+
+export interface FlowGraph {
+  nodes: FlowNode[];
+  edges: FlowEdge[];
 }
 
 export interface ExecutionStep {
@@ -47,96 +91,63 @@ export interface ExecutionStep {
   detail: string;
   lineStart: number;
   lineEnd: number;
-  highlightTone: 'sand' | 'sage';
   variables: VariableState[];
-  activeNodeId: string;
+  activeNodeId?: string;
 }
 
 export interface ExplainResult {
-  detectedLanguage: DetectedLanguage;
+  detectedLanguage: string;
   overview: string;
-  complexityNote: string;
-  flowNodes: FlowNode[];
+  complexity: string;
   steps: ExecutionStep[];
-  engine: 'local' | 'llm';
+  flowGraph: FlowGraph;
 }
 
-export type DiagnosticSeverity =
-  | 'Critical Syntax'
-  | 'Logic Bug'
-  | 'Performance Warning';
+export type DiagnosticSeverity = 'syntax' | 'logic' | 'performance';
+export type DiagnosticConfidence = 'high' | 'medium' | 'low';
 
 export interface DiagnosticItem {
   id: string;
   severity: DiagnosticSeverity;
+  confidence: DiagnosticConfidence;
   title: string;
   lineStart: number;
   lineEnd: number;
-  snippet: string;
-  rootCause: string;
-  beforeCode: string;
-  afterCode: string;
-  fixDescription: string;
+  originalSnippet: string;
+  cause: string;
+  replacement: string;
+  explanation: string;
+  snippetMatches?: boolean;
   applied?: boolean;
 }
 
 export interface AuditResult {
-  detectedLanguage: DetectedLanguage;
+  detectedLanguage: string;
   healthSummary: string;
+  uncertaintyNote?: string;
   diagnostics: DiagnosticItem[];
-  engine: 'local' | 'llm';
 }
 
 export interface TranslateResult {
-  sourceLanguage: DetectedLanguage;
-  targetLanguage: TargetLanguage;
+  sourceLanguage: string;
+  targetLanguage: string;
   translatedCode: string;
   notes: string[];
-  engine: 'local' | 'llm';
 }
 
-export interface LLMConfig {
-  enabled: boolean;
-  provider: 'gemini' | 'openai';
-  apiKey: string;
-  model: string;
+export interface ModeState<T> {
+  result: T | null;
+  stale: boolean;
+  error: {
+    kind: ProviderErrorKind;
+    title: string;
+    message: string;
+    providerMessage?: string;
+  } | null;
 }
 
-export const SOURCE_LANGUAGES: { value: SourceLanguage; label: string }[] = [
-  { value: 'auto', label: 'Auto-Detect' },
-  { value: 'c', label: 'C' },
-  { value: 'cpp', label: 'C++' },
-  { value: 'python', label: 'Python' },
-  { value: 'javascript', label: 'JavaScript' },
-  { value: 'typescript', label: 'TypeScript' },
-  { value: 'java', label: 'Java' },
-  { value: 'go', label: 'Go' },
-  { value: 'rust', label: 'Rust' },
-  { value: 'sql', label: 'SQL' },
-];
-
-export const TARGET_LANGUAGES: { value: TargetLanguage; label: string }[] = [
-  { value: 'python', label: 'Python' },
-  { value: 'javascript', label: 'JavaScript' },
-  { value: 'typescript', label: 'TypeScript' },
-  { value: 'c', label: 'C' },
-  { value: 'cpp', label: 'C++' },
-  { value: 'java', label: 'Java' },
-  { value: 'go', label: 'Go' },
-  { value: 'rust', label: 'Rust' },
-  { value: 'csharp', label: 'C#' },
-];
-
-export const LANGUAGE_LABELS: Record<DetectedLanguage | TargetLanguage, string> = {
-  c: 'C',
-  cpp: 'C++',
-  python: 'Python',
-  javascript: 'JavaScript',
-  typescript: 'TypeScript',
-  java: 'Java',
-  go: 'Go',
-  rust: 'Rust',
-  sql: 'SQL',
-  csharp: 'C#',
-};
-
+export interface UndoEntry {
+  previousCode: string;
+  diagnosticId: string;
+  diagnosticTitle: string;
+}
